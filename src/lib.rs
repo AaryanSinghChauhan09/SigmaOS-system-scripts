@@ -1,240 +1,433 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-system-scripts: system scripts component model.
+//! system-scripts — script inventory and hygiene audit.
 //!
-//! Real implementation: scriptss, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation inspired by shellcheck(1), checkbashisms(1)
+//! and distro profile.d(5)/cron.d conventions:
+//! - Scan script dirs for executable/text files.
+//! - Classify by shebang interpreter (sh/bash/zsh/python/perl/env -S…).
+//! - Hygiene findings: missing shebang, CRLF line endings, non-UTF8,
+//!   interpreter not installed, oversized scripts, binary masquerading
+//!   as script, world-writable.
+//! - Shell dialect lint: bashisms in #!/bin/sh scripts
+//!   ([[ ]], ==, arrays, local, function keyword, pipefail).
+//!
+//! Env: SIGMAOS_SCRIPT_DIRS (colon-separated; default
+//! /etc/profile.d:/etc/init.d:/etc/cron.d:/usr/local/bin).
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Scripts {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum SystemScriptsError {
-    EmptyScriptsName,
-    DuplicateScripts(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SystemScriptsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Severity {
+    pub fn label(&self) -> &'static str {
         match self {
-            Self::EmptyScriptsName => write!(f, "scripts name must not be empty"),
-            Self::DuplicateScripts(id) => write!(f, "duplicate scripts {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
         }
     }
 }
 
-impl std::error::Error for SystemScriptsError {}
-
-pub struct SystemScripts {
-    pub name: String,
-    scriptss: BTreeMap<String, Scripts>,
-    events: BTreeMap<String, Event>,
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub severity: Severity,
+    pub rule: &'static str,
+    pub message: String,
 }
 
-impl SystemScripts {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            scriptss: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Interpreter classification from shebang.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Interpreter {
+    Sh,
+    Bash,
+    Zsh,
+    Dash,
+    Fish,
+    Python,
+    Perl,
+    Ruby,
+    Node,
+    Env, // #!/usr/bin/env <prog>
+    Other(String),
+    None,
+}
+
+impl Interpreter {
+    /// Canonical interpreter binary name for PATH lookup.
+    pub fn binary(&self) -> Option<&str> {
+        match self {
+            Self::Sh => Some("sh"),
+            Self::Bash => Some("bash"),
+            Self::Zsh => Some("zsh"),
+            Self::Dash => Some("dash"),
+            Self::Fish => Some("fish"),
+            Self::Python => Some("python3"),
+            Self::Perl => Some("perl"),
+            Self::Ruby => Some("ruby"),
+            Self::Node => Some("node"),
+            Self::Env => None,
+            Self::Other(s) => Some(s.as_str()),
+            Self::None => None,
         }
     }
 
-    pub fn add_scripts(&mut self, item: Scripts) -> Result<(), SystemScriptsError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemScriptsError::EmptyScriptsName);
+    /// True for POSIX sh-family interpreters.
+    pub fn is_sh_family(&self) -> bool {
+        matches!(self, Self::Sh | Self::Bash | Self::Zsh | Self::Dash)
+    }
+}
+
+/// Parse a shebang line (`#!...`) into an Interpreter.
+pub fn parse_shebang(line: &str) -> Interpreter {
+    let Some(rest) = line.strip_prefix("#!") else {
+        return Interpreter::None;
+    };
+    let mut it = rest.split_whitespace();
+    let prog = it.next().unwrap_or("");
+    // basename of interpreter path
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    // handle #!/usr/bin/env bash
+    if base == "env" {
+        if let Some(real) = it.next() {
+            let rb = real.rsplit('/').next().unwrap_or(real);
+            return match rb {
+                "sh" => Interpreter::Sh,
+                "bash" => Interpreter::Bash,
+                "zsh" => Interpreter::Zsh,
+                "dash" => Interpreter::Dash,
+                "fish" => Interpreter::Fish,
+                "python" | "python3" | "python2" => Interpreter::Python,
+                "perl" => Interpreter::Perl,
+                "ruby" => Interpreter::Ruby,
+                "node" | "nodejs" => Interpreter::Node,
+                other => Interpreter::Other(other.to_string()),
+            };
         }
-        let id = item.id.clone();
-        if self.scriptss.contains_key(&id) {
-            return Err(SystemScriptsError::DuplicateScripts(id.clone()));
+        return Interpreter::Env;
+    }
+    match base {
+        "sh" => Interpreter::Sh,
+        "bash" => Interpreter::Bash,
+        "zsh" => Interpreter::Zsh,
+        "dash" => Interpreter::Dash,
+        "fish" => Interpreter::Fish,
+        "python" | "python3" | "python2" => Interpreter::Python,
+        "perl" => Interpreter::Perl,
+        "ruby" => Interpreter::Ruby,
+        "node" | "nodejs" => Interpreter::Node,
+        other => Interpreter::Other(other.to_string()),
+    }
+}
+
+/// Shell dialect lint: detect bashisms in a #!/bin/sh script body.
+/// Returns (rule, line-content-snippet) pairs.
+pub fn bashisms(body: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (i, line) in body.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue;
         }
-        self.scriptss.insert(id, item);
-        Ok(())
-    }
-
-    pub fn scripts_count(&self) -> usize {
-        self.scriptss.len()
-    }
-
-    pub fn get_scripts(&self, id: &str) -> Option<&Scripts> {
-        self.scriptss.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemScriptsError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemScriptsError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn scriptss(&self) -> impl Iterator<Item = &Scripts> {
-        self.scriptss.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.scriptss.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemScriptsError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemScriptsError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemScriptsError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_scripts(Scripts {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        let checks: &[(&str, &str)] = &[
+            ("[[ ]]", "[["),
+            ("== comparison", "=="),
+            ("array assign", "=("),
+            ("local keyword", "local "),
+            ("function keyword", "function "),
+            ("pipefail", "pipefail"),
+            ("process subst <()", "<("),
+            ("herestring <<<", "<<<"),
+            ("coproc", "coproc "),
+        ];
+        // `[[` must be followed by space/(/!/-( to be bash test syntax —
+        // avoids matching POSIX bracket expressions like [[:space:]].
+        let has_dbracket = ["[[ ", "[[(", "[[!", "[[-"].iter().any(|p| t.contains(p));
+        for &(rule, pat) in checks {
+            let hit = if pat == "[[" {
+                has_dbracket
+            } else {
+                t.contains(pat)
+            };
+            // crude but effective: substring match on code part
+            if hit {
+                // avoid matching '==' inside strings is acceptable for lint
+                out.push((
+                    rule,
+                    format!("{}: {}", i + 1, t.chars().take(60).collect::<String>()),
+                ));
             }
         }
-        Ok(store)
     }
+    out
+}
+
+/// Audit one script file.
+pub fn audit_file(path: &Path) -> Result<Vec<Finding>, std::io::Error> {
+    let mut f = Vec::new();
+    let meta = fs::metadata(path)?;
+    let perm = meta.permissions();
+    let mode = perm.mode();
+    let name = path.display().to_string();
+
+    let bytes = fs::read(path)?;
+    // binary check: NUL byte in first 8k
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.contains(&0) {
+        f.push(Finding {
+            severity: Severity::Error,
+            rule: "binary-in-script-dir",
+            message: format!("{name}: contains NUL bytes (binary file in script path)"),
+        });
+        return Ok(f);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains('\r') {
+        f.push(Finding {
+            severity: Severity::Warn,
+            rule: "crlf",
+            message: format!("{name}: CRLF line endings"),
+        });
+    }
+    if !text.is_ascii() && text.chars().any(|c| c == '\u{fffd}') {
+        f.push(Finding {
+            severity: Severity::Warn,
+            rule: "non-utf8",
+            message: format!("{name}: invalid UTF-8 sequences"),
+        });
+    }
+
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let interp = parse_shebang(first.trim_end());
+    if interp == Interpreter::None {
+        f.push(Finding {
+            severity: Severity::Warn,
+            rule: "no-shebang",
+            message: format!("{name}: missing #! interpreter line"),
+        });
+    } else {
+        // interpreter installed?
+        if let Some(bin) = interp.binary() {
+            // check common locations + PATH via `which`-like search
+            let found = ["/bin", "/usr/bin", "/usr/local/bin", "/sbin", "/usr/sbin"]
+                .iter()
+                .any(|d| Path::new(d).join(bin).exists())
+                || std::env::var_os("PATH")
+                    .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).exists()));
+            if !found {
+                f.push(Finding {
+                    severity: Severity::Warn,
+                    rule: "missing-interpreter",
+                    message: format!("{name}: interpreter {bin:?} not found on system"),
+                });
+            }
+        }
+        // bashism lint for sh-family
+        if interp == Interpreter::Sh || interp == Interpreter::Dash {
+            let body: String = lines.collect::<Vec<_>>().join("\n");
+            for (rule, snip) in bashisms(&body) {
+                f.push(Finding {
+                    severity: Severity::Info,
+                    rule: match rule {
+                        "[[ ]]" => "bashism-test",
+                        "== comparison" => "bashism-eq",
+                        "array assign" => "bashism-array",
+                        "local keyword" => "bashism-local",
+                        "function keyword" => "bashism-function",
+                        "pipefail" => "bashism-pipefail",
+                        "process subst <()" => "bashism-procsubst",
+                        "herestring <<<" => "bashism-herestr",
+                        _ => "bashism-coproc",
+                    },
+                    message: format!("{name}: possible bashism ({rule}) — {snip}"),
+                });
+            }
+        }
+    }
+
+    if mode & 0o002 != 0 {
+        f.push(Finding {
+            severity: Severity::Warn,
+            rule: "world-writable",
+            message: format!("{name}: world-writable permissions {:o}", mode & 0o777),
+        });
+    }
+    if meta.len() > 512 * 1024 {
+        f.push(Finding {
+            severity: Severity::Info,
+            rule: "oversized",
+            message: format!("{name}: {} bytes (>512KiB)", meta.len()),
+        });
+    }
+    Ok(f)
+}
+
+/// Script record summary.
+#[derive(Debug, Clone)]
+pub struct Script {
+    pub path: PathBuf,
+    pub interpreter: Interpreter,
+    pub executable: bool,
+    pub size: u64,
+    pub findings: Vec<Finding>,
+}
+
+/// Scan a directory for scripts (non-recursive). A "script" is any
+/// regular file that is executable OR starts with `#!` OR has a
+/// known script extension (.sh .bash .py .pl .rb).
+pub fn scan_dir(dir: &Path, audit: bool) -> Vec<Script> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&p) else { continue };
+        let exec = meta.permissions().mode() & 0o111 != 0;
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let known_ext = matches!(ext, "sh" | "bash" | "zsh" | "py" | "pl" | "rb");
+        // peek first two bytes for shebang
+        let has_shebang = fs::File::open(&p)
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = [0u8; 2];
+                f.read_exact(&mut buf).map(|_| buf == *b"#!")
+            })
+            .unwrap_or(false);
+        if !(exec || known_ext || has_shebang) {
+            continue;
+        }
+        let findings = if audit {
+            audit_file(&p).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let interp = fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| t.lines().next().map(|l| parse_shebang(l.trim_end())))
+            .unwrap_or(Interpreter::None);
+        out.push(Script {
+            path: p,
+            interpreter: interp,
+            executable: exec,
+            size: meta.len(),
+            findings,
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Default scan dirs.
+pub fn default_dirs() -> Vec<PathBuf> {
+    if let Ok(x) = std::env::var("SIGMAOS_SCRIPT_DIRS") {
+        return x.split(':').map(PathBuf::from).collect();
+    }
+    vec![
+        PathBuf::from("/etc/profile.d"),
+        PathBuf::from("/etc/init.d"),
+        PathBuf::from("/etc/cron.d"),
+        PathBuf::from("/usr/local/bin"),
+    ]
+}
+
+/// Aggregate report.
+pub fn summarize(scripts: &[Script]) -> (usize, usize, usize, usize) {
+    // (total, errors, warnings, infos)
+    let mut e = 0;
+    let mut w = 0;
+    let mut i = 0;
+    for s in scripts {
+        for f in &s.findings {
+            match f.severity {
+                Severity::Error => e += 1,
+                Severity::Warn => w += 1,
+                Severity::Info => i += 1,
+            }
+        }
+    }
+    (scripts.len(), e, w, i)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_scripts(id: &str, name: &str) -> Scripts {
-        Scripts {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn shebang_parse() {
+        assert_eq!(parse_shebang("#!/bin/sh"), Interpreter::Sh);
+        assert_eq!(parse_shebang("#!/bin/bash"), Interpreter::Bash);
+        assert_eq!(parse_shebang("#!/usr/bin/env python3"), Interpreter::Python);
+        assert_eq!(parse_shebang("#!/usr/bin/perl -w"), Interpreter::Perl);
+        assert_eq!(parse_shebang("#!/bin/zsh"), Interpreter::Zsh);
+        assert_eq!(parse_shebang("no shebang"), Interpreter::None);
+        assert_eq!(
+            parse_shebang("#!/opt/custom/tool"),
+            Interpreter::Other("tool".into())
+        );
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemScripts::new("SystemScripts");
-        assert_eq!(m.name, "SystemScripts");
-        assert_eq!(m.scripts_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn bashism_detect() {
+        let body = "if [[ -f x ]]; then\n  a=(1 2)\n  local v=1\nfi\n";
+        let hits = bashisms(body);
+        let rules: Vec<&str> = hits.iter().map(|(r, _)| *r).collect();
+        assert!(rules.contains(&"[[ ]]"));
+        assert!(rules.contains(&"array assign"));
+        assert!(rules.contains(&"local keyword"));
     }
 
     #[test]
-    fn test_add_scripts() {
-        let mut m = SystemScripts::new("SystemScripts");
-        m.add_scripts(sample_scripts("a1", "Alpha")).unwrap();
-        assert_eq!(m.scripts_count(), 1);
-        assert!(m.get_scripts("a1").is_some());
+    fn audit_crlf_and_shebang() {
+        let tmp = std::env::temp_dir().join("sig-script-test.sh");
+        fs::write(&tmp, "#!/bin/sh\r\necho hi\r\n").unwrap();
+        let f = audit_file(&tmp).unwrap();
+        assert!(f.iter().any(|x| x.rule == "crlf"));
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemScripts::new("SystemScripts");
-        assert!(m.add_scripts(sample_scripts("x", "   ")).is_err());
+    fn audit_no_shebang() {
+        let tmp = std::env::temp_dir().join("sig-script-noshebang.sh");
+        fs::write(&tmp, "echo hello\n").unwrap();
+        let f = audit_file(&tmp).unwrap();
+        assert!(f.iter().any(|x| x.rule == "no-shebang"));
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemScripts::new("SystemScripts");
-        m.add_scripts(sample_scripts("x", "One")).unwrap();
-        assert!(m.add_scripts(sample_scripts("x", "Two")).is_err());
+    fn audit_missing_interp() {
+        let tmp = std::env::temp_dir().join("sig-script-badinterp.sh");
+        fs::write(&tmp, "#!/nonexistent/definitely-not-here-xyz\n").unwrap();
+        let f = audit_file(&tmp).unwrap();
+        // Other() has a binary name → checked → not found → warn
+        assert!(f.iter().any(|x| x.rule == "missing-interpreter"));
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = SystemScripts::new("SystemScripts");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn scan_finds_scripts() {
+        let tmp = std::env::temp_dir().join("sig-script-dir");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("a.sh"), "#!/bin/sh\necho a\n").unwrap();
+        fs::write(tmp.join("b.txt"), "just text\n").unwrap();
+        // make a.sh executable
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.join("a.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        let scripts = scan_dir(&tmp, false);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].interpreter, Interpreter::Sh);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
