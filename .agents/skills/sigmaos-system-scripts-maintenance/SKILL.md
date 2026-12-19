@@ -1,6 +1,6 @@
 ---
 name: sigmaos-system-scripts-maintenance
-description: Maintain SigmaOS-system-scripts (system): System scripts component for SigmaOS
+description: "Maintain SigmaOS-system-scripts (system): System scripts component for SigmaOS"
 ---
 
 # SigmaOS-system-scripts Maintenance & Parity Skill
