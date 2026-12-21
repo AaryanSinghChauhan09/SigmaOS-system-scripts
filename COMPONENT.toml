@@ -3,7 +3,7 @@ name = "SigmaOS-system-scripts"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "System scripts component for SigmaOS"
+description = "system-scripts — script inventory and hygiene audit"
 upstream = []
 
 [contract]
