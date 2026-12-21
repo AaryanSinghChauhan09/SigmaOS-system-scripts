@@ -7,7 +7,7 @@ description = "system-scripts — script inventory and hygiene audit"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-system-scripts"]
 depends_on = ["SigmaOS-system"]
 
 [maturity]
