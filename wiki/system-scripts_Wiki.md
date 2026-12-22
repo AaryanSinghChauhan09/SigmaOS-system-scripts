@@ -4,7 +4,7 @@ system-scripts — script inventory and hygiene audit
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-system-scripts`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
