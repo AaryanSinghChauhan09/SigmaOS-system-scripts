@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** System scripts component for SigmaOS
+- **Description:** system-scripts — script inventory and hygiene audit
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-system-scripts` · Version `0.1.0` · Kind `system_core` · Category `System Services`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
