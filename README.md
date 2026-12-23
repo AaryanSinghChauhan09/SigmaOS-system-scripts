@@ -1,6 +1,6 @@
 # SigmaOS-system-scripts
 
-- **Description:** system-scripts — script inventory and hygiene audit
+- **Description:** Script inventory and hygiene audit
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~519 non-empty LOC
 - **Tests:** `tests/` present

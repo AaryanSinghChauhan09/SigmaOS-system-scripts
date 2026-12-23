@@ -4,7 +4,7 @@ System scripts component for SigmaOS
 
 ## Overview
 
-`SigmaOS-system-scripts` — system-scripts — script inventory and hygiene audit. It follows the fleet-wide
+`SigmaOS-system-scripts` — Script inventory and hygiene audit. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

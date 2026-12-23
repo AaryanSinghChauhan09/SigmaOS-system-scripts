@@ -3,7 +3,7 @@ name = "SigmaOS-system-scripts"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "system-scripts — script inventory and hygiene audit"
+description = "Script inventory and hygiene audit"
 license = "GPL-3.0-or-later"
 upstream = []
 

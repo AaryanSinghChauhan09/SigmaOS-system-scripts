@@ -1,6 +1,6 @@
 # SigmaOS-system-scripts Component Wiki
 
-system-scripts — script inventory and hygiene audit
+Script inventory and hygiene audit
 
 ## Component contract
 
